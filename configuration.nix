@@ -1,7 +1,10 @@
 # The root module: the machine itself, and whatever does not belong to one of
 # the four files it imports. Boot and disks, networking, locale, the user, and
 # the GUI applications that are installed but configured elsewhere or not at
-# all.
+# all -- and, the one terminal program that is here rather than in
+# terminal.nix, the qbt-tui front end to the qBittorrent daemon below,
+# because the pair is one application and splitting it over two files would
+# hide that.
 #
 # What is deliberately NOT here:
 #   - terminal.nix   foot, fish, tmux, Neovim, micro, the shell tools that
@@ -16,8 +19,82 @@
 # better list than a stale copy of eight of them. configuration.nix(5) and
 # `nixos-help` are the other two references.
 
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 
+let
+  # ------------------------------------------------------------- qbt-tui
+  # The interface to the qbittorrent-nox declared further down. Not a
+  # second client: it holds no torrents and does no peer networking of its
+  # own, it drives the running daemon over the same WebUI API a browser
+  # would use.
+  #
+  # It needs no credentials, which is the whole point of the LocalHostAuth
+  # line in that service: with none to state, there is no secret to keep out
+  # of the Nix store. It does need the server URL, and has no default for
+  # it -- given nothing it exits with "server.url is required" -- so the
+  # wrapper below supplies it.
+  #
+  # A local derivation because nixpkgs has no package for it, and no TUI for
+  # qBittorrent at all -- qbittorrent-cli is a non-interactive CLI, and the
+  # ncurses clients in nixpkgs (rtorrent) are separate clients with their
+  # own sessions. It is a small Go program with no C dependencies, so the
+  # whole package is the three facts below.
+  #
+  # Updating it means moving version and BOTH hashes together: `version`
+  # picks the tag, `hash` is the source, and `vendorHash` covers the Go
+  # module set that go.mod pins. Set either hash to lib.fakeHash and the
+  # failed build prints the real one. The upstream tests run during the
+  # build; the ones that want a qBittorrent in Docker are behind a
+  # `-tags=integration` build tag, so they stay out of it.
+  qbtTui = pkgs.buildGoModule (finalAttrs: {
+    pname = "qbittorrent-tui";
+    version = "0.1.6";
+
+    src = pkgs.fetchFromGitHub {
+      owner = "nickvanw";
+      repo = "qbittorrent-tui";
+      tag = "v${finalAttrs.version}";
+      hash = "sha256-dfEZr4gWZLEVeXxtj98Ektp5uhCpPT6P1/PFtBb/tu0=";
+    };
+
+    vendorHash = "sha256-S8ZOHJ+tVLLHFRllZ0iOTOiwuOVe4IL6wAfV10Olatc=";
+
+    # The URL, read out of the service's own option so that moving the port
+    # cannot leave the TUI pointed at a closed socket. In the binary rather
+    # than in environment.sessionVariables, which is applied by PAM when a
+    # session starts and so would not reach any shell already open at the
+    # time of the rebuild -- this works immediately, and without a config
+    # file in ~ that would have to be kept in step by hand.
+    #
+    # --set-default, not --set, so `qbt-tui --url ...` still wins and the
+    # TUI can be aimed at some other qBittorrent for one run.
+    #
+    # 127.0.0.1 spelled out rather than "localhost": this machine's
+    # /etc/hosts answers localhost with ::1 first, and the Web UI binds the
+    # IPv4 address above, so every request would open a connection to ::1,
+    # have it refused, and only then fall back. It does work -- Go tries
+    # each address in turn -- but it is a refused connect per poll for
+    # nothing, and naming the same address the service binds leaves no
+    # resolver in the path at all.
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postInstall = ''
+      wrapProgram $out/bin/qbt-tui \
+        --set-default QBT_SERVER_URL \
+          "http://127.0.0.1:${toString config.services.qbittorrent.webuiPort}"
+    '';
+
+    meta = {
+      description = "Terminal UI for qBittorrent";
+      homepage = "https://github.com/nickvanw/qbittorrent-tui";
+      # Stated by the README and the release packaging; upstream ships no
+      # LICENSE file to point at.
+      license = pkgs.lib.licenses.mit;
+      # The binary is qbt-tui, not qbittorrent-tui, which is what the
+      # command to run is called.
+      mainProgram = "qbt-tui";
+    };
+  });
+in
 {
   imports = [
     # Include the results of the hardware scan.
@@ -219,6 +296,9 @@
     extraGroups = [
       "networkmanager"
       "wheel"
+      # Read access to what the qBittorrent daemon downloads; see the
+      # tmpfiles entry that creates that directory setgid to this group.
+      "qbittorrent"
     ];
   };
 
@@ -255,6 +335,93 @@
   # Allow unfree packages
   nixpkgs.config.allowUnfree = true;
 
+  # ----------------------------------------------------------- qBittorrent
+  # The daemon rather than the desktop app: qbittorrent-nox, under its own
+  # system user, started at boot, so a torrent keeps seeding with nobody
+  # logged in and no window open. qbt-tui in the let block above is the
+  # only interface to it.
+  #
+  # The GUI package came out when this went in, and the two really are
+  # exclusive: each keeps its own session, so the same torrent list cannot
+  # be in both, and they would collide on the Web UI port anyway -- the
+  # second to start simply fails to bind.
+  #
+  # Everything the daemon knows is declared here, which is a stronger claim
+  # than it looks. With serverConfig non-empty the module reinstalls
+  # qBittorrent.conf from the store before every start, so a preference
+  # changed through the API survives until the next restart and no longer.
+  # Change settings here and rebuild; do not expect them to stick the other
+  # way round. (Emptying serverConfig is the opposite trade: the daemon
+  # then owns its own config and this file says nothing about it.)
+  services.qbittorrent = {
+    enable = true;
+
+    # Fixed, rather than the random high port qBittorrent otherwise picks
+    # and rewrites into its config: a stable number is what the firewall
+    # hole below and the router's forward can both name. Nothing arrives
+    # without that forward -- this laptop is behind NAT -- so the hole only
+    # buys incoming peers once the router agrees too.
+    torrentingPort = 6881;
+
+    serverConfig = {
+      # Without this nox will not start on a fresh profile at all: the
+      # first run asks for the legal notice to be accepted on a terminal
+      # that a systemd service does not have.
+      LegalNotice.Accepted = true;
+
+      Preferences.WebUI = {
+        # Loopback only, and not negotiable given the next line: this API
+        # adds torrents and rewrites the daemon's settings, so it must not
+        # be reachable from the network. Not from the tailnet either --
+        # --shields-up above already refuses that, but this does not rely
+        # on it.
+        Address = "127.0.0.1";
+
+        # Authentication off for loopback clients, which is what keeps this
+        # file free of secrets: the alternative is a Password_PBKDF2 hash,
+        # and anything written from here is world-readable in the Nix
+        # store. Safe only because of the Address line above.
+        #
+        # qbt-tui needs it: unless given an API key it always POSTs to
+        # /api/v2/auth/login and then looks for a session cookie in the
+        # reply. Measured on 5.2.2 rather than assumed -- with the bypass
+        # on, that login returns 204 and still sets QBT_SID_<port>, which
+        # is the cookie it checks for, so empty credentials get through.
+        LocalHostAuth = false;
+      };
+
+      # Where downloads land. Not ~/Downloads, and that is not a
+      # preference: the module's unit sets ProtectHome=yes, so /home does
+      # not exist as far as this process is concerned. The directory is
+      # created below, since the module makes only the profile and config
+      # ones.
+      #
+      # This is the 5.x key. Preferences\Downloads\SavePath is the pre-4.2
+      # spelling and is ignored; the name here is the one nox 5.2.2 writes
+      # out itself.
+      BitTorrent.Session.DefaultSavePath = "/var/lib/qBittorrent/downloads";
+    };
+  };
+
+  # setgid, so everything written below inherits the qbittorrent group, and
+  # group-writable, so a finished download can be read and moved out from a
+  # normal login -- the files themselves come out 644 owned by the daemon's
+  # user, and write permission on the directory is what allows deleting
+  # them. edo is put in that group below.
+  systemd.tmpfiles.settings.qbittorrent-downloads = {
+    "/var/lib/qBittorrent/downloads"."d" = {
+      mode = "2775";
+      user = "qbittorrent";
+      group = "qbittorrent";
+    };
+  };
+
+  # The peer port, TCP for connections and UDP for DHT and uTP. Deliberately
+  # not the module's openFirewall, which would open the Web UI port as well,
+  # and that one is bound to loopback precisely so nothing can reach it.
+  networking.firewall.allowedTCPPorts = [ 6881 ];
+  networking.firewall.allowedUDPPorts = [ 6881 ];
+
   # List packages installed in system profile.
   # You can use https://search.nixos.org/ to find more packages (and options).
   environment.systemPackages = with pkgs; [
@@ -276,6 +443,7 @@
     apostrophe
     tor-browser
     yt-dlp
+    qbtTui # the interface to the qbittorrent-nox service above
   ];
 
   programs.nix-ld.enable = true;
