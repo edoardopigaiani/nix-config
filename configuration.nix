@@ -444,6 +444,8 @@ in
     tor-browser
     yt-dlp
     qbtTui # the interface to the qbittorrent-nox service above
+    anydesk
+    google-chrome
   ];
 
   programs.nix-ld.enable = true;
