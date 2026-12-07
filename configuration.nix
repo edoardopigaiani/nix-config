@@ -440,7 +440,6 @@ in
     glow
     zed-editor # themed by terminal.nix, which builds its colourscheme
     btop
-    apostrophe
     tor-browser
     yt-dlp
     qbtTui # the interface to the qbittorrent-nox service above
